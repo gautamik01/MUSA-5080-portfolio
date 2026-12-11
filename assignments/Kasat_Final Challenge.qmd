@@ -1,0 +1,2652 @@
+---
+title: "Predicting Future Infestations in Philadelphia"
+subtitle: "MUSA 5080 Public Policy Analytics: Final Challenge"
+author: "Sara Cerami, Gautami Kasat, Tegan Lochner, Sophia Meyers"
+date: "December 11, 2026"
+format:
+  html:
+    toc: true
+    toc-location: left
+    toc-depth: 2
+    code-fold: true
+    theme: cosmo
+    embed-resources: true
+---
+
+# EXECUTIVE SUMMARY
+
+**In 2019 there were 460 pest reports. If the city had checked the 134
+neighborhoods our model flagged each month, it would have found 91 of
+them. Checking the neighborhoods that complained the month before would
+have found 60. Same amount of work, 31 more reports caught.**
+
+Philadelphia City Council passed a resolution in October of this year,
+declaring a public-health and quality of life emergency over severe rat
+infestations. The resolution calls on the departments of public health,
+licenses and inspections, and sanitation to work together to solve the
+issue. The City also hired its first dedicated Rat Abatement Manager.
+Philadelphia now has the direction, infrastructure, and resources to
+address the issue, they just don’t have the best data. What if instead
+of guessing where to deploy resources, the City could pinpoint the
+precise location of the complaints before they are made? Our data tool
+predicts residential infestation complaints so the City can address
+infestations proactively. This approach will:
+
+- Save scarce city resources.
+- Mitigate public health risks associated with infestations.
+- Ensure safe and habitable units for renters.
+
+The tool predicts the complaint location at the start of each month
+using information from the prior months in the 311 infestation complaint
+data. The model then produces a list of \~134 block groups (10% of total
+block groups) with the highest rate of complaints. These are the block
+groups that should be prioritized for intervention.
+
+# EXPLORATORY ANALYSIS & DATA CLEANING DECISIONS
+
+We began by brainstorming issues the City of Philadelphia faces and
+data-driven approaches that could contribute to an effective solution.
+This included addressing the travel of illegal drugs across the city,
+fatal crashes where vital organs can be saved for donations, and
+stoplight timing to improve the flow of traffic and reduce speeding.
+Ultimately, after sifting through the data available on OpenDataPhilly
+and researching what variables we would need to build each model
+effectively, we decided on predicting residential pest infestation
+complaints in Philadelphia.
+
+The dependent variable is the number of infestation 311 calls per block
+group in a given month. Each model adds new predictors to the previous
+model. The predictors we selected are last month's infestation
+complaints; last month's demolition permits, demolition violation cases,
+building permits, and six categories of 311 requests (missed
+trash/recycling, illegal dumping, sanitation/dumpster violations, two
+types of maintenance complaints, and vacant properties); eight census
+measures (median age, household size, unemployment, vacancy, renter
+occupancy, multifamily housing, pre-1940 housing, and overcrowding); and
+five fixed neighborhood features (community gardens, transit stops, low
+food access, restaurants, and vacant buildings).
+
+It is crucial to remember that the term “predictor” does not mean
+causation. While building this model we are under no assumption that any
+of the predictors (aka variables) are the cause of increased
+infestations in Philadelphia buildings. We are simply try to spatially
+correlate where some of these predictors occur with where infestations
+may occur. Correlation does not equal causation.
+
+In order to use all of these data sets we had to constrain the data from
+2016-2020. All of the ACS data is from the five year American Community
+Survey, which covers 2015 - 2020. Furthermore, for many of the datasets
+we decided to drop the na values, mutate some of the columns to create
+variables that would work in a model, and join the data with spatial
+data so that each point had a location.
+
+We cleaned the data to ensure it was usable with the following
+strategies:
+
+- parsed request dates
+- standardized the service names (uppercase, trimmed spaces)
+- removed duplicate records
+- dropped records with no date, no coordinates, or coordinates outside
+  the Philadelphia area
+
+```{r SETUP}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+
+library(tidyverse)   # includes lubridate
+library(tidycensus)
+library(broom)
+library(knitr)
+library(kableExtra)
+library(httr2)
+library(sf)
+library(spdep)
+library(here)
+library(scales)
+```
+
+```{r PROJECT SETTINGS}
+# from 2016 to lat day of the current previous month
+start_date <- as.Date("2016-11-01")
+
+end_date <- floor_date(Sys.Date(), "month") - days(1)
+
+state_fips <- "42"
+county_fips <- "101"
+crs_wgs84 <- 4326
+crs_philly <- 2272  
+```
+
+## DATSETS THAT MIGHT WORK
+
+- CERT rental suitability: Geocoding or parcel join issue
+- (Resolved and added to model) Neighborhood food retail: geoid in 2010
+  version need to be compatible to 2020
+- Narcotics: 311 goes from 2016-2020 and narcotics is only 2025-2026 so
+  they dont overlap at all. if we cn fix 311 api and find more recent
+  data it can be added
+
+## LOADING CSV AND GEOJSON DATA
+
+```{r LOAD CSV DATA}
+
+# PROJECT DATASETS LOAD (TO BE ADDED TO)
+
+data_dir <- here("data") # this should make it so that we don't have to keep changing the code because of our diff root folders
+
+cert_rental_suitability <- read_csv(
+  file.path(data_dir, "CERT_RENTAL_SUTBLTY.csv"),
+  show_col_types = FALSE
+)
+
+community_gardens <- read_csv(
+  file.path(data_dir, "Community_Gardens.csv"),
+  show_col_types = FALSE
+)
+
+narcotics_hex_centroids <- read_csv(
+  file.path(data_dir, "narcotics_hex_centroids.csv"),
+  show_col_types = FALSE
+)
+
+neighborhood_food_retail <- read_csv(
+  file.path(data_dir, "NeighborhoodFoodRetail.csv"),
+  show_col_types = FALSE
+)
+
+transit_stops <- read_csv(
+  file.path(data_dir, "Transit_Stops.csv"),
+  show_col_types = FALSE
+)
+
+vcnt_lot_indctrs <- st_read(
+  file.path(data_dir, "Vacant_Indicators_Bldg.geojson"),
+  quiet = TRUE
+)
+
+find_data <- function(pattern) {
+  f <- list.files(data_dir, pattern = pattern, ignore.case = TRUE, full.names = TRUE)
+  if (length(f) == 0) stop("No file in data/ matches: ", pattern)
+  f[1]
+}
+
+demolitions <- read_csv(find_data("demolition.*\\.csv$"), show_col_types = FALSE)
+
+combined_sewer_service_area <- st_read(find_data("sewer.*\\.geojson$"), quiet = TRUE)
+business_improvement_districts <- st_read(find_data("improvement|bid.*\\.geojson$"), quiet = TRUE)
+litter_index <- st_read(find_data("litter.*\\.geojson$"), quiet = TRUE)
+```
+
+```{r LOAD API ACS}
+
+## LOADING before the other apis so I can use acs_bg to aggregate my other csv in the following cleaning steps
+
+acs_variables_all <- load_variables(
+  year = 2020,
+  dataset = "acs5"
+  )
+
+acs_topics <- c(
+  "B01003", "B01002", "B11001", "B11017",
+  "B19013", "B19057", "B17001", "B23025",
+  "B25001", "B25002", "B25003", "B25010",
+  "B25014", "B25024", "B25034", "B25047",
+  "B25070", "B08201"
+)
+
+acs_variable_lookup <- acs_variables_all %>%
+  filter(
+    str_sub(name, 1, 6) %in% acs_topics,
+    !str_detect(name, "M$")
+  ) %>%
+  select(name, label, concept)
+
+
+# ACS VARIABLES
+acs_selected_codes <- c(
+  "B01003_001",
+  "B01002_001",
+  "B11001_001",
+  "B11017_002",
+  "B19013_001",
+  "B19057_002",
+  "B17001_001",
+  "B17001_002",
+  "B17001_017",
+  "B23025_003",
+  "B23025_005",
+  "B25001_001",
+  "B25002_003",
+  "B25003_003",
+  "B25010_001",
+  "B25014_005",
+  "B25014_006",
+  "B25014_007",
+  "B25014_011",
+  "B25014_012",
+  "B25014_013",
+  "B25024_004",
+  "B25024_005",
+  "B25024_006",
+  "B25024_007",
+  "B25024_008",
+  "B25024_009",
+  "B25034_011",
+  "B25047_003",
+  "B25070_001",
+  "B25070_008",
+  "B25070_009",
+  "B25070_010",
+  "B08201_002"
+)
+
+
+# 2020 ACS BLOCK-GROUP DATA
+
+acs_bg <- get_acs(
+  geography = "block group",
+  variables = acs_selected_codes,
+  state = state_fips,
+  county = county_fips,
+  year = 2020,
+  survey = "acs5",
+  output = "wide",
+  geometry = TRUE,
+  progress_bar = FALSE
+) %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  st_transform(crs_philly)
+
+```
+
+```{r ACS FEATURE CREATION}
+# CREATE ACS NEIGHBORHOOD FEATURES
+
+acs_features <- acs_bg %>%
+  st_drop_geometry() %>%
+  transmute(
+    GEOID,
+
+    total_population = B01003_001E,
+    median_age = B01002_001E,
+    total_households = B11001_001E,
+
+    median_household_income = B19013_001E,
+
+    unemployment_rate = if_else(
+      B23025_003E > 0,
+      B23025_005E / B23025_003E,
+      NA_real_
+    ),
+
+    public_assistance_households = B19057_002E,
+
+    total_housing_units = B25001_001E,
+    vacant_housing_units = B25002_003E,
+    vacancy_rate = if_else(
+      B25001_001E > 0,
+      B25002_003E / B25001_001E,
+      NA_real_
+    ),
+
+    renter_occupied_units = B25003_003E,
+    average_household_size = B25010_001E,
+
+    renter_occupancy_rate = if_else(
+      B25001_001E - B25002_003E > 0,
+      B25003_003E / (B25001_001E - B25002_003E),
+      NA_real_
+    ),
+
+    multifamily_units = rowSums(
+      across(c(
+        B25024_004E, B25024_005E, B25024_006E,
+        B25024_007E, B25024_008E, B25024_009E
+      )),
+      na.rm = FALSE
+    ),
+
+    multifamily_rate = if_else(
+      B25001_001E > 0,
+      multifamily_units / B25001_001E,
+      NA_real_
+    ),
+
+    older_housing_units = B25034_011E,
+
+    older_housing_rate = if_else(
+      B25001_001E > 0,
+      B25034_011E / B25001_001E,
+      NA_real_
+    ),
+
+    households_without_vehicles = B08201_002E,
+
+    overcrowded_units = rowSums(
+      across(c(
+        B25014_005E, B25014_006E, B25014_007E,
+        B25014_011E, B25014_012E, B25014_013E
+      )),
+      na.rm = FALSE
+    ),
+    overcrowding_rate = if_else(
+  B25001_001E > 0,
+  overcrowded_units / B25001_001E,
+  NA_real_
+  ),
+
+    renter_cost_burdened_units = rowSums(
+      across(c(B25070_008E, B25070_009E, B25070_010E)),
+      na.rm = FALSE
+    ),
+
+    rent_burden_rate = if_else(
+      B25070_001E > 0,
+      renter_cost_burdened_units / B25070_001E,
+      NA_real_
+    )
+  )
+acs_features <- acs_features %>%
+  select(-households_without_vehicles)
+```
+
+## CLEANING AND COVERTING CSV DATASETS
+
+```{r CLEAN NARCOTICS}
+# Clean NARCOTICS (ONLY 2025-2026 SO DOESNT OVERLAP WITH THE 2016-2020 INFESTATION 311 WE HAVE)
+narcotics_clean <- narcotics_hex_centroids %>%
+  mutate(
+    month = as.Date(month, format = "%Y/%m/%d"),
+    grid_id = as.character(grid_id),
+    arrests = as.numeric(arrests),
+    total_value = as.numeric(total_value),
+    guns = as.numeric(guns),
+    cash = as.numeric(cash)
+  ) %>%
+  filter(
+    !is.na(X),
+    !is.na(Y),
+    !is.na(month),
+    !is.na(grid_id)
+  ) %>%
+  distinct(grid_id, month, .keep_all = TRUE)
+
+# Convert to spatial
+narcotics_sf <- st_as_sf(
+  narcotics_clean,
+  coords = c("X", "Y"),
+  crs = 3857,
+  remove = FALSE
+) %>%
+  st_transform(2272)
+
+```
+
+```{r CLEAN GARDENS}
+# Clean COMMUNITY GARDENS
+community_gardens_clean <- community_gardens %>%
+  filter(
+    !is.na(X),
+    !is.na(Y),
+    !is.na(garden_name)
+  ) %>%
+  mutate(
+    garden_status = str_to_upper(str_trim(garden_status)),
+    address = str_trim(address),
+    garden_name = str_trim(garden_name)
+  ) %>%
+  distinct(garden_name, address, .keep_all = TRUE)
+
+# Convert to spatial
+community_gardens_sf <- st_as_sf(
+  community_gardens_clean,
+  coords = c("X", "Y"),
+  crs = 3857,
+  remove = FALSE
+) %>%
+  st_transform(2272)
+
+# COMMUNITY GARDENS TO CENSUS BLOCK GROUPS
+
+community_gardens_bg <- st_join(
+  community_gardens_sf,
+  acs_bg %>% select(GEOID),
+  join = st_within,
+  left = TRUE
+)
+
+# GARDENS BY BLOCK GROUP
+
+community_gardens_bg_count <- community_gardens_bg %>%
+  st_drop_geometry() %>%
+  filter(!is.na(GEOID)) %>%
+  count(GEOID, name = "community_garden_count")
+```
+
+```{r CLEAN TRANSIT}
+# Clean TRANSIT STOPS
+transit_stops_clean <- transit_stops %>%
+  mutate(
+    Longitude = as.numeric(Longitude),
+    Latitude = as.numeric(Latitude),
+    Stop_ID = as.character(Stop_ID),
+    Stop_Name = str_trim(Stop_Name)
+  ) %>%
+  filter(
+    !is.na(Longitude),
+    !is.na(Latitude),
+    between(Longitude, -180, 180),
+    between(Latitude, -90, 90)
+  ) %>%
+  distinct(Stop_ID, .keep_all = TRUE)
+
+# Convert to spatial
+transit_stops_sf <- st_as_sf(
+  transit_stops_clean,
+  coords = c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+) %>%
+  st_transform(2272)
+
+# TRANSIT STOPS TO CENSUS BLOCK GROUPS
+
+transit_stops_bg <- st_join(
+  transit_stops_sf,
+  acs_bg %>% select(GEOID),
+  join = st_within,
+  left = TRUE
+)
+
+#  TRANSIT STOPS BY BLOCK GROUP
+
+transit_stops_bg_count <- transit_stops_bg %>%
+  st_drop_geometry() %>%
+  filter(!is.na(GEOID)) %>%
+  count(GEOID, name = "transit_stop_count")
+```
+
+```{r CLEAN DEMOLITIONS}
+# Clean and fix dates for DEMOLITIONS
+demolitions_clean <- demolitions %>%
+  mutate(
+    address = str_squish(str_to_upper(address)),
+    zip = as.character(zip),
+    record_type = str_squish(str_to_upper(record_type)),
+    typeofwork = str_squish(str_to_upper(typeofwork)),
+    status = str_squish(str_to_upper(status)),
+
+    start_date = as.Date(start_date),
+    completed_date = as.Date(completed_date),
+
+    lat = as.numeric(lat),
+    lng = as.numeric(lng)
+  ) %>%
+
+  filter(
+    !is.na(lat),
+    !is.na(lng),
+    !is.na(start_date),
+
+    between(lat, 39.5, 40.5),
+    between(lng, -75.5, -74.5),
+
+    start_date >= as.Date("2016-11-01"),
+    start_date <= as.Date("2026-11-30")
+  ) %>%
+
+  mutate(
+    completed_date = if_else(
+      completed_date > as.Date("2026-11-30") |
+        completed_date < start_date,
+      as.Date(NA),
+      completed_date
+    )
+  ) %>%
+
+  distinct(
+    caseorpermitnumber,
+    address,
+    start_date,
+    .keep_all = TRUE
+  )
+
+# Convert to spatial
+demolitions_sf <- st_as_sf(
+  demolitions_clean,
+  coords = c("lng", "lat"),
+  crs = 4326,
+  remove = FALSE
+) %>%
+  st_transform(2272)
+
+demolition_permits <- demolitions_clean %>%
+  filter(
+    record_type == "PERMIT",
+    typeofwork %in% c(
+      "MINOR DEMOLITION",
+      "FULL",
+      "CITY DEMOLITION",
+      "MAJOR DEMOLITION"
+    )
+  )
+
+demolition_permits_sf <- demolition_permits %>%
+  filter(
+    !is.na(lat), !is.na(lng),
+    between(lat, -90, 90),
+    between(lng, -180, 180)
+  ) %>%
+  st_as_sf(
+    coords = c("lng", "lat"),
+    crs = 4326,
+    remove = FALSE
+  ) %>%
+  st_transform(2272)
+
+demolition_permits_bg <- st_join(
+  demolition_permits_sf,
+  acs_bg %>% select(GEOID),
+  join = st_within,
+  left = TRUE
+)
+
+# MONTHLY DEMOLITION PREDICTORS BY BLOCK GROUP
+
+demolition_bg_monthly <- demolition_permits_bg %>%
+  st_drop_geometry() %>%
+  filter(
+    !is.na(GEOID),
+    start_date >= as.Date("2016-11-01"),
+    start_date < as.Date("2020-04-01")
+  ) %>%
+  mutate(month = floor_date(start_date, "month")) %>%
+  count(GEOID, month, typeofwork) %>%
+  pivot_wider(
+    names_from = typeofwork,
+    values_from = n,
+    values_fill = 0,
+    names_prefix = "demolition_"
+  ) %>%
+  mutate(
+    demolition_total = rowSums(
+      across(starts_with("demolition_")),
+      na.rm = TRUE
+    )
+  )
+# FILTER DEMOLITION-RELATED VIOLATION CASES
+
+demolition_violation_cases <- demolitions_clean %>%
+  filter(record_type == "VIOLATION CASE")
+
+# CONVERT THEM TO SPATIAL DATA
+
+demolition_violations_sf <- demolition_violation_cases %>%
+  filter(
+    !is.na(lat),
+    !is.na(lng),
+    between(lat, -90, 90),
+    between(lng, -180, 180)
+  ) %>%
+  st_as_sf(
+    coords = c("lng", "lat"),
+    crs = 4326,
+    remove = FALSE
+  ) %>%
+  st_transform(2272)
+#VIOLATION CASES TO BLOCK GROUPS
+
+demolition_violations_bg <- st_join(
+  demolition_violations_sf,
+  acs_bg %>% select(GEOID),
+  join = st_within,
+  left = TRUE
+)
+# MONTHLY VIOLATION CASES BY BLOCK GROUP
+
+demolition_violations_bg_monthly <- demolition_violations_bg %>%
+  st_drop_geometry() %>%
+  filter(!is.na(GEOID)) %>%
+  mutate(month = floor_date(start_date, "month")) %>%
+  count(GEOID, month, name = "demolition_violation_count")
+
+```
+
+```{r CLEAN SEWER}
+# Transform SEWER SERVICE
+combined_sewer_service_area_clean <- combined_sewer_service_area %>%
+  st_make_valid() %>%
+  st_transform(2272)
+
+# COMBINED SEWER AREA BY BLOCK GROUP
+
+combined_sewer_bg <- st_intersection(
+  acs_bg %>% select(GEOID),
+  combined_sewer_service_area_clean
+)
+
+combined_sewer_bg_area <- combined_sewer_bg %>%
+  mutate(intersection_area = as.numeric(st_area(geometry))) %>%
+  st_drop_geometry() %>%
+  group_by(GEOID) %>%
+  summarise(
+    combined_sewer_area = sum(intersection_area),
+    .groups = "drop"
+  )
+
+# PERCENTAGE OF EACH BLOCK GROUP WITH COMBINED SEWER
+
+block_group_area <- acs_bg %>%
+  mutate(total_area = as.numeric(st_area(geometry))) %>%
+  st_drop_geometry() %>%
+  select(GEOID, total_area)
+
+combined_sewer_bg_features <- block_group_area %>%
+  left_join(combined_sewer_bg_area, by = "GEOID") %>%
+  mutate(
+    combined_sewer_area = replace_na(combined_sewer_area, 0),
+    combined_sewer_pct = combined_sewer_area / total_area
+  )
+```
+
+```{r CLEAN FOOD RETAIL}
+# Clean NEIGHBORHOOD FOOD RETAIL
+food_retail_clean <- neighborhood_food_retail %>%
+  mutate(
+    GEOID10 = sprintf("%.0f", as.numeric(geoid10)),
+    hpss_access = str_trim(hpss_access),
+    non_residential = str_trim(non_residential),
+    across(c(lpss_per1000, hpss_per1000, pct_hpss, total_restaurants), as.numeric)
+  ) %>%
+  distinct(GEOID10, .keep_all = TRUE) %>%
+  transmute(
+    GEOID10,
+    lpss_per1000,
+    hpss_per1000,
+    pct_hpss,
+    low_food_access = as.integer(hpss_access %in% c("Low Access", "No Access")),
+    total_restaurants
+  )
+
+# 2010 BLOCK GROUP SHAPES
+
+bg_2010 <- get_acs(
+  geography = "block group",
+  variables = "B01003_001",
+  state = state_fips,
+  county = county_fips,
+  year = 2019,
+  geometry = TRUE,
+  progress_bar = FALSE
+) %>%
+  select(GEOID10 = GEOID) %>%
+  st_transform(crs_philly)
+
+# Convert to spatial
+
+food_retail_2010_sf <- bg_2010 %>%
+  left_join(food_retail_clean, by = "GEOID10") %>%
+  st_make_valid()
+
+# FOOD RETAIL RATES TO 2020 BLOCK GROUPS
+
+food_rates_bg <- acs_bg %>%
+  select(GEOID) %>%
+  st_point_on_surface() %>%
+  st_join(
+    food_retail_2010_sf %>%
+      select(lpss_per1000, hpss_per1000, pct_hpss, low_food_access)
+  ) %>%
+  st_drop_geometry() %>%
+  distinct(GEOID, .keep_all = TRUE)
+
+# RESTAURANT COUNTS TO 2020 BLOCK GROUPS (AREA SHARE)
+
+restaurants_bg <- st_intersection(
+  acs_bg %>% select(GEOID),
+  food_retail_2010_sf %>%
+    mutate(area_2010 = as.numeric(st_area(.))) %>%
+    select(total_restaurants, area_2010)
+) %>%
+  mutate(
+    piece_area = as.numeric(st_area(.)),
+    restaurants = total_restaurants * (piece_area / area_2010)
+  ) %>%
+  st_drop_geometry() %>%
+  group_by(GEOID) %>%
+  summarise(
+    total_restaurants = sum(restaurants, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# FOOD RETAIL BY BLOCK GROUP
+
+food_retail_bg <- acs_bg %>%
+  st_drop_geometry() %>%
+  select(GEOID) %>%
+  left_join(food_rates_bg, by = "GEOID") %>%
+  left_join(restaurants_bg, by = "GEOID")
+
+# CHECK
+
+nrow(food_retail_bg) == nrow(acs_bg)
+
+c(
+  before = sum(food_retail_clean$total_restaurants, na.rm = TRUE),
+  after = sum(food_retail_bg$total_restaurants, na.rm = TRUE)
+)
+```
+
+```{r CLEAN BID LITTER VACANT}
+
+# --- BIDs (polygons): share of each block group inside a BID ---
+bid_bg <- st_intersection(
+    acs_bg %>% select(GEOID),
+    business_improvement_districts %>% st_make_valid() %>% st_transform(crs_philly) %>% select()
+  ) %>%
+  mutate(piece_area = as.numeric(st_area(geometry))) %>%
+  st_drop_geometry() %>%
+  group_by(GEOID) %>%
+  summarise(bid_area = sum(piece_area), .groups = "drop") %>%
+  right_join(block_group_area, by = "GEOID") %>%
+  mutate(bid_pct = pmin(replace_na(bid_area, 0) / total_area, 1)) %>%
+  select(GEOID, bid_pct)
+
+# --- VACANT BUILDINGS: count per block group ---
+# st_point_on_surface works whether the file is points or building footprints
+vacant_bg <- vcnt_lot_indctrs %>%
+  st_make_valid() %>%
+  st_transform(crs_philly) %>%
+  st_point_on_surface() %>%
+  st_join(acs_bg %>% select(GEOID), join = st_within) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(GEOID)) %>%
+  count(GEOID, name = "vacant_bldg_count")
+
+# --- LITTER INDEX: average litter score per block group ---
+litter_bg <- st_intersection(
+    acs_bg %>% select(GEOID),
+    litter_index %>% st_make_valid() %>% st_transform(crs_philly) %>% select(SCORE)
+  ) %>%
+  mutate(piece_area = as.numeric(st_area(geometry))) %>%
+  st_drop_geometry() %>%
+  group_by(GEOID) %>%
+  summarise(
+    litter_score = weighted.mean(as.numeric(SCORE), piece_area, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+## LOADING APIs
+
+```{r LOAD API VIOLATIONS}
+
+# DOWNLOAD PROPERTY VIOLATIONS MONTH BY MONTH
+#avoids 10000 api limit
+get_violations_month <- function(month_start) {
+
+  month_end <- month_start %m+% months(1)
+
+  start_text <- format(month_start, "%Y-%m-%d")
+  end_text <- format(month_end, "%Y-%m-%d")
+
+  offset_value <- 0
+  monthly_results <- list()
+
+  message("Downloading violations for: ", start_text)
+
+  repeat {
+
+    query <- paste0(
+      "SELECT cartodb_id, violationdate, casetype, ",
+      "violationcode, violationcodetitle, ",
+      "caseprioritydesc, violationstatus, unit_type, ",
+      "ST_Y(the_geom) AS lat, ST_X(the_geom) AS lng ",
+      "FROM violations ",
+      "WHERE violationdate >= '", start_text, "' ",
+      "AND violationdate < '", end_text, "' ",
+      "ORDER BY violationdate, cartodb_id ",
+      "LIMIT 10000 OFFSET ", offset_value
+    )
+
+    response <- request("https://phl.carto.com/api/v2/sql") |>
+      req_url_query(q = query) |>
+      req_perform() |>
+      resp_body_json(simplifyVector = TRUE)
+
+    batch <- as_tibble(response$rows)
+
+    if (nrow(batch) == 0) break
+
+    monthly_results[[length(monthly_results) + 1]] <- batch
+
+    if (nrow(batch) < 10000) break
+
+    offset_value <- offset_value + 10000
+  }
+
+  bind_rows(monthly_results)
+}
+
+violation_months <- seq(
+  as.Date("2016-11-01"),
+  as.Date("2020-03-01"),
+  by = "month"
+)
+
+violations_raw <- map_dfr(
+  violation_months,
+  get_violations_month
+)
+
+```
+
+```{r LOAD API 311}
+
+# Download records month by month to avoid the 10,000 record limit.
+
+get_311_month <- function(month_start) {
+
+  month_end <- month_start %m+% months(1)
+
+  start_text <- format(month_start, "%Y-%m-%d")
+  end_text <- format(month_end, "%Y-%m-%d")
+
+  offset_value <- 0
+  monthly_results <- list()
+message("Downloading 311 records for: ", start_text)
+  repeat {
+
+    query <- paste0(
+      "SELECT cartodb_id, requested_datetime, service_name, status, ",
+      "ST_Y(the_geom) AS lat, ST_X(the_geom) AS lng ",
+      "FROM public_cases_fc ",
+      "WHERE requested_datetime >= '", start_text, "' ",
+      "AND requested_datetime < '", end_text, "' ",
+      "ORDER BY requested_datetime, cartodb_id ",
+      "LIMIT 10000 OFFSET ", offset_value
+    )
+
+    response <- request("https://phl.carto.com/api/v2/sql") |>
+      req_url_query(q = query) |>
+      req_perform() |>
+      resp_body_json(simplifyVector = TRUE)
+
+    batch <- as_tibble(response$rows)
+
+    if (nrow(batch) == 0) break
+
+    monthly_results[[length(monthly_results) + 1]] <- batch
+
+    if (nrow(batch) < 10000) break
+
+    offset_value <- offset_value + 10000
+  }
+
+  bind_rows(monthly_results)
+}
+
+months_to_download <- seq(
+  as.Date("2016-11-01"),
+  as.Date("2020-4-01"),
+  by = "month"
+)
+
+philly_311_raw <- map_dfr(
+  months_to_download,
+  get_311_month
+)
+```
+
+```{r LOAD API PERMITS}
+permits_raw <- request("https://phl.carto.com/api/v2/sql") |>
+  req_url_query(
+    q = "SELECT cartodb_id, permitissuedate, status, permittype,
+                permitdescription, applicanttype,
+                commercialorresidential, numberofstories,
+                numberofunits, unit_type, geocode_x, geocode_y,
+                ST_Y(the_geom) AS lat,
+                ST_X(the_geom) AS lng
+         FROM permits
+         WHERE permitissuedate >= '2016-11-01'
+           AND permitissuedate < '2026-12-01'
+         ORDER BY cartodb_id
+         LIMIT 10000"
+  ) |>
+  req_perform() |>
+  resp_body_json(simplifyVector = TRUE)
+
+permits_raw <- permits_raw$rows
+```
+
+## CLEANING AND CONVERTING APIS
+
+```{r CLEANING API VIOLATIONS}
+# VIOLATIONS
+violations_clean <- violations_raw %>%
+  mutate(
+    cartodb_id = as.character(cartodb_id),
+    violationdate = as.Date(violationdate),
+    month = floor_date(violationdate, "month"),
+    casetype = str_squish(as.character(casetype)),
+    caseprioritydesc = str_squish(as.character(caseprioritydesc)),
+    violationstatus = str_squish(as.character(violationstatus)),
+    violationcode = str_squish(as.character(violationcode)),
+    violationcodetitle = str_squish(str_to_upper(as.character(violationcodetitle))),
+    unit_type = str_squish(as.character(unit_type)),
+    lat = as.numeric(lat),
+    lng = as.numeric(lng)
+  ) %>%
+  filter(
+    !is.na(violationdate),
+    !is.na(lat),
+    !is.na(lng),
+    between(lat, 39, 41),
+    between(lng, -76, -74)
+  ) %>%
+  distinct(cartodb_id, .keep_all = TRUE)
+
+```
+
+```{r CLEANING API PERMITS}
+# PERMITS
+permits_clean <- permits_raw %>%
+  mutate(
+    cartodb_id = as.character(cartodb_id),
+    permitissuedate = as.Date(permitissuedate),
+    month = floor_date(permitissuedate, "month"),
+    status = str_squish(as.character(status)),
+    permittype = str_squish(as.character(permittype)),
+    permitdescription = str_squish(as.character(permitdescription)),
+    applicanttype = str_squish(as.character(applicanttype)),
+    commercialorresidential =
+      str_squish(as.character(commercialorresidential)),
+    unit_type = str_squish(as.character(unit_type)),
+    numberofstories = as.numeric(numberofstories),
+    numberofunits = as.numeric(numberofunits),
+    lat = as.numeric(lat),
+    lng = as.numeric(lng)
+  ) %>%
+  filter(
+    !is.na(permitissuedate),
+    !is.na(lat),
+    !is.na(lng),
+    between(lat, 39, 41),
+    between(lng, -76, -74)
+  ) %>%
+  distinct(cartodb_id, .keep_all = TRUE)
+```
+
+```{r API CONVERTING SPATIAL}
+
+violations_sf <- st_as_sf(
+  violations_clean,
+  coords = c("lng", "lat"),
+  crs = 4326,
+  remove = FALSE
+) %>%
+  st_transform(crs_philly)
+
+permits_sf <- st_as_sf(
+  permits_clean,
+  coords = c("lng", "lat"),
+  crs = 4326,
+  remove = FALSE
+) %>%
+  st_transform(crs_philly)
+
+# ASSIGN PROPERTY VIOLATIONS TO BLOCK GROUPS
+
+violations_bg <- st_join(
+  violations_sf,
+  acs_bg %>% select(GEOID),
+  join = st_within,
+  left = TRUE
+)
+
+violations_bg_monthly <- violations_bg %>%
+  st_drop_geometry() %>%
+  filter(!is.na(GEOID)) %>%
+  mutate(
+    month = floor_date(violationdate, "month"),
+    pest_violation = str_detect(
+      violationcodetitle,
+      "RODENT|INSECT|INFEST|PEST|VERMIN|RUBBISH|GARBAGE|ANIMAL|TRASH"   
+    )
+  ) %>%
+  group_by(GEOID, month) %>%
+  summarise(
+    property_violation_count = n(),                                   # all violations (Models 1-7)
+    pest_violation_count = sum(pest_violation, na.rm = TRUE),         # pest only
+    other_violation_count = property_violation_count - pest_violation_count,  # everything else
+    .groups = "drop"
+  )
+
+# PERMITS TO CENSUS BLOCK GROUPS
+
+permits_bg <- st_join(
+  permits_sf,
+  acs_bg %>% select(GEOID),
+  join = st_within,
+  left = TRUE
+)
+
+#  PERMITS BY BLOCK GROUP AND MONTH
+
+permits_bg_monthly <- permits_bg %>%
+  st_drop_geometry() %>%
+  filter(
+    !is.na(GEOID),
+    permitissuedate >= as.Date("2016-11-01"),
+    permitissuedate < as.Date("2020-04-01")
+  ) %>%
+  mutate(month = floor_date(permitissuedate, "month")) %>%
+  count(GEOID, month, name = "permit_count")
+```
+
+```{r CLEANING API/SPATIAL 311}
+# CLEANING SPATIAL ASSIGNMENT AND MONTHLY AGGREGATION
+
+philly_311_clean <- philly_311_raw %>%
+  mutate(
+    cartodb_id = as.character(cartodb_id),
+
+    requested_datetime = ymd_hms(
+      requested_datetime,
+      tz = "UTC",
+      quiet = TRUE
+    ),
+
+    month = floor_date(requested_datetime, "month"),
+
+    service_name = str_squish(
+      str_to_upper(as.character(service_name))
+    ),
+
+    status = str_squish(
+      str_to_upper(as.character(status))
+    ),
+
+    lat = as.numeric(lat),
+    lng = as.numeric(lng),
+
+    # Dependent variable: residential infestation reports
+    infestation = service_name == "INFESTATION RESIDENTIAL"
+  ) %>%
+  filter(!is.na(requested_datetime)) %>%
+  distinct(cartodb_id, .keep_all = TRUE)
+
+
+# SELECTED 311 PREDICTOR CATEGORIES
+
+predictor_categories <- c(
+  "RUBBISH/RECYCLABLE MATERIAL COLLECTION",
+  "ILLEGAL DUMPING",
+  "SANITATION / DUMPSTER VIOLATION",
+  "SANITATION VIOLATION",
+  "MAINTENANCE RESIDENTIAL OR COMMERCIAL",
+  "MAINTENANCE COMPLAINT",
+  "VACANT HOUSE OR COMMERCIAL",
+  "CONSTRUCTION COMPLAINTS",
+  "DEAD ANIMAL IN STREET",
+  "HOMELESS ENCAMPMENT REQUEST"
+)
+
+
+# CONVERT 311 RECORDS TO SPATIAL DATA
+
+philly_311_sf <- st_as_sf(
+  philly_311_clean %>%
+    filter(
+      !is.na(lat),
+      !is.na(lng),
+      between(lat, 39, 41),
+      between(lng, -76, -74)
+    ),
+  coords = c("lng", "lat"),
+  crs = 4326,
+  remove = FALSE
+) %>%
+  st_transform(crs_philly)
+
+
+# ASSIGN 311 RECORDS TO CENSUS BLOCK GROUPS
+
+philly_311_bg <- st_join(
+  philly_311_sf,
+  acs_bg %>% select(GEOID),
+  join = st_within,
+  left = TRUE
+)
+
+
+# CHECK SPATIAL ASSIGNMENT
+
+philly_311_bg %>%
+  st_drop_geometry() %>%
+  summarise(
+    total_records = n(),
+    assigned_records = sum(!is.na(GEOID)),
+    unassigned_records = sum(is.na(GEOID)),
+    percent_assigned = round(
+      mean(!is.na(GEOID)) * 100, 2
+    )
+  )
+```
+
+```{r CLEANING 311 CONTINUED}
+#Continued from previous had error didnt want to rerun bg
+# AGGREGATE SELECTED 311 PREDICTORS
+
+predictors_311_monthly <- philly_311_bg %>%
+  st_drop_geometry() %>%
+  filter(
+    service_name %in% predictor_categories,
+    !is.na(GEOID),
+    requested_datetime >= as.POSIXct("2016-11-01", tz = "UTC"),
+    requested_datetime < as.POSIXct("2021-01-01", tz = "UTC")
+  ) %>%
+  count(GEOID, month, service_name) %>%
+  pivot_wider(
+    names_from = service_name,
+    values_from = n,
+    values_fill = 0,
+    names_prefix = "311_"
+  )
+
+# AGGREGATE RESIDENTIAL INFESTATION REPORTS
+
+infestation_monthly <- philly_311_bg %>%
+  st_drop_geometry() %>%
+  filter(
+    infestation,
+    !is.na(GEOID),
+    requested_datetime >= as.POSIXct("2016-11-01", tz = "UTC"),
+    requested_datetime < as.POSIXct("2021-01-01", tz = "UTC")
+  ) %>%
+  count(GEOID, month, name = "infestation_count")
+
+# AGGREGATE ALL 311 CALLS FOR REPORTING HABIT
+
+reporting_monthly <- philly_311_bg %>%
+  st_drop_geometry() %>%
+  filter(
+    !is.na(GEOID),
+    requested_datetime >= as.POSIXct("2016-11-01", tz = "UTC"),
+    requested_datetime < as.POSIXct("2021-01-01", tz = "UTC")
+  ) %>%
+  count(GEOID, month, name = "all_311_count")
+```
+
+## AGGREGATION and MODEL PANEL
+
+```{r AGGREGATION and MODEL PANEL}
+
+block_group_months <- expand_grid(
+  GEOID = as.character(acs_bg$GEOID),
+  month = seq(
+    as.Date("2016-11-01"),
+    as.Date("2020-03-01"),
+    by = "month"
+  )
+)
+
+#  MODELING DATASET
+
+#311 AND ACS FEATURES
+
+model_panel <- block_group_months %>%
+  left_join(
+    infestation_monthly,
+    by = c("GEOID", "month")
+  ) %>%
+  left_join(
+    predictors_311_monthly,
+    by = c("GEOID", "month")
+  ) %>%
+  left_join(
+    acs_features,
+    by = "GEOID"
+  ) %>%
+  mutate(
+    infestation_count = replace_na(infestation_count, 0L),
+    across(starts_with("311_"), ~ replace_na(.x, 0L))
+  )
+
+#DEMOLITIONS 
+model_panel <- model_panel %>%
+  left_join(
+    demolition_bg_monthly,
+    by = c("GEOID", "month")
+  ) %>%
+  mutate(
+    across(
+      starts_with("demolition_"),
+      ~ replace_na(.x, 0)
+    )
+  )
+
+# DEMOLITION VIOLATION
+
+model_panel <- model_panel %>%
+  left_join(
+    demolition_violations_bg_monthly,
+    by = c("GEOID", "month")
+  ) %>%
+  mutate(
+    demolition_violation_count = replace_na(
+      demolition_violation_count, 0L
+    )
+  )
+
+# PROPERTY VIOLATIONS
+
+model_panel <- model_panel %>%
+  left_join(violations_bg_monthly, by = c("GEOID", "month")) %>%
+  mutate(
+    property_violation_count = replace_na(property_violation_count, 0L),
+    pest_violation_count = replace_na(pest_violation_count, 0L),
+    other_violation_count = replace_na(other_violation_count, 0L)
+  )
+
+# PERMITS
+
+model_panel <- model_panel %>%
+  left_join(
+    permits_bg_monthly,
+    by = c("GEOID", "month")
+  ) %>%
+  mutate(
+    permit_count = replace_na(permit_count, 0L)
+  )
+
+# COMMUNITY GARDENS
+
+model_panel <- model_panel %>%
+  left_join(
+    community_gardens_bg_count,
+    by = "GEOID"
+  ) %>%
+  mutate(
+    community_garden_count = replace_na(
+      community_garden_count, 0L
+    )
+  )
+
+# TRANSIT STOPS
+
+model_panel <- model_panel %>%
+  left_join(
+    transit_stops_bg_count,
+    by = "GEOID"
+  ) %>%
+  mutate(
+    transit_stop_count = replace_na(
+      transit_stop_count, 0L
+    )
+  )
+
+# COMBINED SEWER COVERAGE
+
+model_panel <- model_panel %>%
+  left_join(
+    combined_sewer_bg_features %>%
+      select(GEOID, combined_sewer_pct),
+    by = "GEOID"
+  )
+
+# RETAIL FOOD STORES
+
+model_panel <- model_panel %>%
+  left_join(
+    food_retail_bg %>%
+      select(GEOID, lpss_per1000, hpss_per1000, pct_hpss,
+             low_food_access, total_restaurants),
+    by = "GEOID"
+  )
+
+# BID, VACANT BUILDINGS, LITTER (static, no lag needed)
+model_panel <- model_panel %>%
+  left_join(bid_bg,    by = "GEOID") %>%
+  left_join(vacant_bg, by = "GEOID") %>%
+  left_join(litter_bg, by = "GEOID") %>%
+  mutate(
+    bid_pct           = replace_na(bid_pct, 0),
+    vacant_bldg_count = replace_na(vacant_bldg_count, 0L)
+  )
+
+# ADD REPORTING HABIT TO THE PANEL
+# Turn raw call counts into calls per 1,000 residents so big and
+# small block groups can be compared fairly.
+
+model_panel <- model_panel %>%
+  left_join(reporting_monthly, by = c("GEOID", "month")) %>%
+  mutate(
+    all_311_count   = replace_na(all_311_count, 0L),   # no calls that month = 0
+    all_311_per1000 = if_else(
+      total_population > 0,
+      all_311_count / total_population * 1000,
+      NA_real_                                          # avoid dividing by zero
+    )
+  )
+
+# ONE-MONTH LAGGED PREDICTORS (EXCLUDING STAGNANT PREDICTORS)
+
+model_panel_lagged <- model_panel %>%
+  arrange(GEOID, month) %>%
+  group_by(GEOID) %>%
+  mutate(
+    infestation_count_lag1 = lag(infestation_count),
+
+        across(
+      c(
+        starts_with("311_"),
+        starts_with("demolition_"),
+        property_violation_count,
+        pest_violation_count,
+        other_violation_count,
+        permit_count,
+        all_311_count,      # NEW: use LAST month's calling habit,
+        all_311_per1000     # NEW: so we only use info the city would have
+      ),
+      ~ lag(.x, 1)
+    )
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(infestation_count_lag1))
+
+```
+
+# FULL REPRODUCIBLE MODEL BUILDING PROCESS
+
+We created eight Poisson models. We chose to use a Poisson regression
+because it predicts counts per spatial unit, works with data that has no
+negative observations, and handles many observations with values of 0.
+
+## CREATING THE CHRONOLOGICAL SPLIT OF TRAINING AND TESTING DATA
+
+```{r TEST TRAIN SPLIT}
+# CHRONOLOGICAL TRAIN/TEST SPLIT
+
+model_train <- model_panel_lagged %>%
+  filter(month <= as.Date("2018-12-01"))
+
+model_validation <- model_panel_lagged %>%
+  filter(
+    month >= as.Date("2019-01-01"),
+    month <= as.Date("2019-12-01")
+  )
+
+model_test <- model_panel_lagged %>%
+  filter(month >= as.Date("2020-01-01"))
+
+```
+
+```{r IMPUTATION VALUES FOR MISSING ACS}
+# ACS IMPUTATION VALUES FROM TRAINING DATA TO FILL IN MISSING VALUES
+
+acs_imputation_values <- model_train %>%
+  summarise(
+    across(
+      c(
+        median_household_income,
+        rent_burden_rate,
+        average_household_size,
+        vacancy_rate,
+        renter_occupancy_rate,
+        multifamily_rate,
+        older_housing_rate,
+        overcrowding_rate,
+        unemployment_rate,
+        median_age,
+        lpss_per1000,
+        hpss_per1000,
+        pct_hpss,
+        low_food_access,
+        total_restaurants,
+        litter_score,
+        all_311_per1000     # NEW: fill missing rates (e.g., zero-population block groups)
+      ),
+      ~ median(.x, na.rm = TRUE)
+    )
+  )
+
+# APPLY TO MISSING ACS
+
+acs_variables <- names(acs_imputation_values)
+
+impute_acs <- function(data) {
+  data %>%
+    mutate(
+      across(
+        all_of(acs_variables),
+        ~ replace_na(.x, acs_imputation_values[[cur_column()]])
+      )
+    )
+}
+
+model_train <- impute_acs(model_train)
+model_validation <- impute_acs(model_validation)
+model_test <- impute_acs(model_test)
+```
+
+We split by time because the tool predicts a future month based on
+recent conditions. A random split would let the model learn from months
+that come after the ones it predicts.
+
+## POISSON MODEL
+
+```{r MODEL EVALUATION METHOD}
+
+evaluate_models <- function(...) {
+
+  models <- list(...)
+
+  imap_dfr(models, function(model, model_name) {
+
+    predictions <- predict(
+      model,
+      newdata = model_validation,
+      type = "response"
+    )
+
+    actual <- model_validation$infestation_count
+
+    tibble(
+      model = model_name,
+      RMSE = sqrt(mean((actual - predictions)^2)),
+      MAE = mean(abs(actual - predictions))
+    )
+
+  }) %>%
+    mutate(
+      RMSE = round(RMSE, 3),
+      MAE = round(MAE, 3)
+    )
+}
+```
+
+```{r BASELINE}
+poisson_baseline <- glm(
+  infestation_count ~
+    demolition_total +
+    demolition_violation_count,
+  data = model_train,
+  family = poisson(link = "log")
+)
+```
+
+```{r MODEL 2 BASELINE + ACS CHARACTERISTICS}
+
+poisson_acs <- update(
+  poisson_baseline,
+  . ~ . +
+    median_age +
+    average_household_size +
+    unemployment_rate +
+    vacancy_rate +
+    renter_occupancy_rate +
+    multifamily_rate +
+    older_housing_rate +
+    overcrowding_rate
+)
+```
+
+```{r  MODEL 3 ACS + 311 PREDICTORS + PERMITS}
+poisson_expanded <- update(
+  poisson_acs,
+  . ~ . +
+    `311_RUBBISH/RECYCLABLE MATERIAL COLLECTION` +
+    `311_ILLEGAL DUMPING` +
+    `311_SANITATION / DUMPSTER VIOLATION` +
+    `311_MAINTENANCE RESIDENTIAL OR COMMERCIAL` +
+    `311_MAINTENANCE COMPLAINT` +
+    `311_VACANT HOUSE OR COMMERCIAL` +
+    permit_count
+)
+```
+
+```{r MODEL 4 EXPANDED MODEL + PREVIOUS MONTH INFESTATION COUNT}
+poisson_lagged <- update(poisson_expanded, . ~ . + infestation_count_lag1)
+```
+
+```{r MODEL 5 EXPANDED MODEL + PREVIOUS MONTH INFESTATION COUNT, GARDEN, TRANSIT STOPS}
+poisson_spatial <- update(poisson_lagged, . ~ . + community_garden_count + transit_stop_count)
+```
+
+```{r MODEL 6 EXPANDED MODEL + PREVIOUS MONTH INFESTATION COUNT, LOW FOOD ACCESS, TOTAL RESTS}
+poisson_food <- update(poisson_spatial, . ~ . + low_food_access + total_restaurants)
+summary(poisson_food)
+```
+
+```{r MODEL 7 FOOD RETAIL + BID, VACANCY, LITTER}
+
+poisson_neighborhood <- update(
+  poisson_food,
+  . ~ . + vacant_bldg_count
+)
+
+summary(poisson_neighborhood)
+```
+
+```{r MODEL 8 SECRET INGREDIENT}
+poisson_secret_ingredient <- update(
+  poisson_neighborhood,
+  . ~ . + pest_violation_count + other_violation_count
+)
+
+summary(poisson_secret_ingredient)
+```
+
+```{r MODEL COMPARISON}
+#ADD TO EVERY TIME WE ADD A PREDICTOR TO THE MODEL
+validation_comparison <- evaluate_models(
+  "Baseline" = poisson_baseline,
+  "ACS Model" = poisson_acs,
+  "Expanded Model" = poisson_expanded,
+  "Lagged Model" = poisson_lagged,
+  "Spatial Model" = poisson_spatial,
+  "Food Retail Model" = poisson_food,
+  "Neighborhood Model" = poisson_neighborhood
+)
+
+validation_comparison
+```
+
+## CHECKING FOR OVERDISPERSION AFETER ADDED INITIAL DATA
+
+```{r CHECK OVERDISPERSION}
+
+check_overdispersion <- function(model) {
+  sum(residuals(model, type = "pearson")^2) /
+    df.residual(model)
+}
+
+tibble(
+  model = c("Lagged Model", "Spatial Model", "Food Retail Model",
+            "Neighborhood Model"),
+  dispersion = c(
+    check_overdispersion(poisson_lagged),
+    check_overdispersion(poisson_spatial),
+    check_overdispersion(poisson_food),
+    check_overdispersion(poisson_neighborhood)
+    )
+)
+```
+
+OVERDISPERSION CLOSE TO 1 SO SHOULD BE ABLE TO CONTINUE WITH POISSON
+
+We checked the models for overdispersion, which happens when the data
+has more spread than the model anticipates. Because the dispersion rate
+was close to 1 for every model, we did not need a negative binomial
+model. We report RMSE and MAE, but they don’t give a very clear measure
+of model effectiveness because the Poisson regression is sensitive to
+errors when expected counts are low. Complaints average about 0.03 per
+block group per month, so predicting zero everywhere would also have a
+small MAE. The metric that matters for the City is the capture rate: if
+inspectors visit the top 10% of block groups the model flags each month
+(134 block groups), what share of next month's complaints happen there?
+
+## MORANS I SPATIAL AUTOCORRELATION
+
+```{r MORANS I SPATIAL AUTOCORRELATION}
+
+model_validation$residual <- model_validation$infestation_count -
+  predict(poisson_neighborhood, newdata = model_validation, type = "response")
+residuals_bg <- model_validation %>%
+  group_by(GEOID) %>%
+  summarise(
+    mean_residual = mean(residual),
+    .groups = "drop"
+  )
+
+residuals_bg_sf <- acs_bg %>%
+  select(GEOID, geometry) %>%
+  left_join(residuals_bg, by = "GEOID") %>%
+  filter(!is.na(mean_residual))
+
+neighbors <- poly2nb(residuals_bg_sf, queen = TRUE)
+
+weights <- nb2listw(
+  neighbors,
+  style = "W",
+  zero.policy = TRUE
+)
+
+moran.test(
+  residuals_bg_sf$mean_residual,
+  weights,
+  zero.policy = TRUE
+)
+```
+
+**Moran's I on the validation errors came out to 0.04 (p = 0.003). So
+there's some clustering left, but not much. The model picks up most of
+the spatial pattern in infestation reports, and only a little bit of
+neighborhood-level variation is still slipping through.**
+
+## FINAL MODEL TEST
+
+```{r FINAL MODEL TEST}
+# REFIT BEST MODEL ON TRAIN + VALIDATION (2016-2019)
+
+final_train <- bind_rows(model_train, model_validation)
+
+poisson_final <- glm(
+  formula(poisson_neighborhood),
+  data = final_train,
+  family = poisson(link = "log")
+)
+
+# PREDICT JAN-MAR 2020 (NEVER SEEN)
+
+model_test <- model_test %>%
+  mutate(
+    pred = predict(poisson_final, newdata = model_test, type = "response"),
+    error = pred - infestation_count      # + = over-predicted
+  )
+
+model_test %>%
+  summarise(
+    RMSE = sqrt(mean(error^2)),
+    MAE = mean(abs(error))
+  )
+```
+
+**On the three months it had never seen (January to March 2020), the
+final model was off by about 0.05 infestation reports per block group
+per month on average (MAE 0.050, RMSE 0.141). That's in line with its
+2019 validation results, so it holds up on new data.**
+
+The final model uses 23 predictors: last month's infestation complaints;
+last month's demolition permits, demolition violation cases, building
+permits, and six categories of 311 requests (missed trash/recycling,
+illegal dumping, sanitation/dumpster violations, two types of
+maintenance complaints, and vacant properties); eight census measures
+(median age, household size, unemployment, vacancy, renter occupancy,
+multifamily housing, pre-1940 housing, and overcrowding); and five fixed
+neighborhood features (community gardens, transit stops, low food
+access, restaurants, and vacant buildings).
+
+## MODELS TRIED AND DROPPED
+
+We tried a model that attempted to predict what the outcome would be if
+each block group complained at the same rate, but we decided it was too
+difficult to interpret and took away from the model’s value. We also
+built and tested median income, rent burden, combined sewer coverage,
+business improvement districts, litter scores, detailed food-store
+rates, and additional 311 categories (construction, dead animals,
+encampments), but none were kept in the final model because they hurt
+the capture rate.
+
+```{r CAPTURE RATE FUNCTION}
+capture_rate <- function(model, top_share = 0.10, data = model_validation) {
+  n_top <- round(n_distinct(data$GEOID) * top_share)
+
+  data %>%
+    mutate(pred = predict(model, newdata = data, type = "response")) %>%
+    group_by(month) %>%
+    mutate(flagged = rank(-pred, ties.method = "first") <= n_top) %>%
+    ungroup() %>%
+    summarise(
+      total_reports  = sum(infestation_count),
+      reports_caught = sum(infestation_count[flagged]),
+      share_caught   = reports_caught / total_reports
+    )
+}
+```
+
+```{r CAPTURE ALL MODELS}
+poisson_null <- glm(infestation_count ~ 1, data = model_train, family = poisson)
+
+models <- list(
+  "Null (average only)" = poisson_null,
+  "Baseline"            = poisson_baseline,
+  "ACS Model"           = poisson_acs,
+  "Expanded Model"      = poisson_expanded,
+  "Lagged Model"        = poisson_lagged,
+  "Spatial Model"       = poisson_spatial,
+  "Food Retail Model"   = poisson_food,
+  "Neighborhood Model"  = poisson_neighborhood,
+  "Secret Ingredient Model" = poisson_secret_ingredient
+  )
+
+capture_table <- map_dfr(models, capture_rate, .id = "model")
+
+capture_table %>%
+  kable(digits = 3, caption = "Share of 2019 complaints caught by flagging the top 10% of block groups") %>%
+  kable_styling()
+```
+
+```{r DROP ONE NEW PREDICTOR}
+drop_one <- list(
+  "All three new"     = poisson_neighborhood,
+  "Without BID"       = update(poisson_neighborhood, . ~ . - bid_pct),
+  "Without vacancy"   = update(poisson_neighborhood, . ~ . - vacant_bldg_count),
+  "Without litter"    = update(poisson_neighborhood, . ~ . - litter_score),
+  "None of them (M6)" = poisson_food
+)
+
+map_dfr(drop_one, capture_rate, .id = "model") %>%
+  kable(digits = 3) %>%
+  kable_styling()
+```
+
+# WHO WINS, WHO LOSES, BACKED BY ERROR ANALYSIS
+
+The model correctly predicted 20% of block groups that had infestation
+complaints. The model successfully identifies about 50% more complaints
+than the previous month’s complaint data. In other words, if the City
+were to rely solely on the previous month’s complaint data to deploy
+resources, it would miss about 50% more complaints than our model.
+
+The model helps places that already report pests and can miss places
+that don't. It learns from complaints, so block groups that call 311
+often get flagged first. Block groups with similar conditions but fewer
+calls get flagged less.
+
+When each planning district was held out, errors were highest in the
+Southwest and North-Central districts, at up to 0.09 complaints per
+block group per month. Those districts also have the most complaints, so
+larger errors there are partly expected.
+
+## MODEL vs LAST MONTH
+
+```{r MODEL VS LAST MONTH}
+# EACH MONTH: RANK BLOCK GROUPS BY MODEL vs BY LAST MONTH'S COUNT
+# both only use information available before that month
+
+n_top <- round(n_distinct(model_test$GEOID) * 0.10)
+
+model_test %>%
+  group_by(month) %>%
+  mutate(
+    model_top = rank(-pred,                   ties.method = "first") <= n_top,
+    naive_top = rank(-infestation_count_lag1, ties.method = "first") <= n_top
+  ) %>%
+  summarise(
+    model_list      = sum(infestation_count[model_top]) / sum(infestation_count),
+    last_month_list = sum(infestation_count[naive_top]) / sum(infestation_count),
+    .groups = "drop"
+  )
+```
+
+```{r MODEL VS LAST MONTH 2019}
+# SAME COMPARISON ON 2019 (12 MONTHS, MORE REPORTS)
+# poisson_neighborhood was trained on 2016-2018 only, so 2019 is unseen
+
+model_validation %>%
+  mutate(pred = predict(poisson_neighborhood, newdata = model_validation, type = "response")) %>%
+  group_by(month) %>%
+  mutate(
+    model_top = rank(-pred,                   ties.method = "first") <= n_top,
+    naive_top = rank(-infestation_count_lag1, ties.method = "first") <= n_top
+  ) %>%
+  summarise(
+    total_reports = sum(infestation_count),
+    model_caught  = sum(infestation_count[model_top]),
+    naive_caught  = sum(infestation_count[naive_top]),
+    .groups = "drop"
+  ) %>%
+  summarise(
+    total_reports   = sum(total_reports),
+    model_list      = sum(model_caught) / sum(total_reports),
+    last_month_list = sum(naive_caught) / sum(total_reports)
+  )
+```
+
+## SPATIAL CV
+
+```{r SPATIAL CV}
+# PLANNING DISTRICTS (same source as Week 6)
+
+districts <- st_read(
+  "https://services.arcgis.com/fLeGjb7u4uXqeF9q/arcgis/rest/services/Planning_Districts/FeatureServer/0/query?outFields=*&where=1%3D1&f=geojson",
+  quiet = TRUE
+) %>%
+  st_transform(crs_philly)
+
+# EACH BLOCK GROUP TO ONE DISTRICT (point inside it)
+
+bg_district <- acs_bg %>%
+  select(GEOID) %>%
+  st_point_on_surface() %>%
+  st_join(districts %>% select(district = dist_name)) %>%
+  st_drop_geometry()
+
+cv_data <- final_train %>%
+  left_join(bg_district, by = "GEOID") %>%
+  filter(!is.na(district))
+
+# HIDE ONE DISTRICT, TRAIN ON THE REST, PREDICT THE HIDDEN ONE
+
+spatial_cv <- map_dfr(unique(cv_data$district), function(d) {
+
+  train <- cv_data %>% filter(district != d)
+  test  <- cv_data %>% filter(district == d)
+
+  fit <- glm(formula(poisson_final), data = train,
+             family = poisson(link = "log"))
+
+  test %>%
+    mutate(pred = predict(fit, newdata = test, type = "response")) %>%
+    summarise(
+      district    = d,
+      n_rows      = n(),
+      mean_actual = mean(infestation_count),
+      MAE         = mean(abs(infestation_count - pred))
+    )
+})
+
+spatial_cv %>% arrange(desc(MAE))
+
+# MAP: WHERE DOES THE MODEL STRUGGLE?
+
+districts %>%
+  left_join(spatial_cv, by = c("dist_name" = "district")) %>%
+  ggplot() +
+  geom_sf(aes(fill = MAE), color = "white") +
+  scale_fill_viridis_c() +
+  theme_void() +
+  labs(title = "Error when each planning district is held out")
+```
+
+**When we hid each planning district from training and predicted it from
+the rest of the city, the error stayed between about 0.04 and 0.09
+reports per block group per month. The model doesn't depend on having
+seen a neighborhood before. Errors were highest in the southwest and
+north-central districts, which also tend to have more reports.**
+
+## ERRORS BY INCOME
+
+```{r ERRORS BY INCOME}
+# INCOME GROUPS: QUARTERS OF BLOCK GROUP MEDIAN INCOME
+
+income_breaks <- quantile(model_test$median_household_income,
+                          c(0, .25, .5, .75, 1), na.rm = TRUE)
+
+errors_by_income <- model_test %>%
+  mutate(
+    income_group = cut(median_household_income,
+                       breaks = income_breaks,
+                       labels = c("Lowest", "Low-mid", "High-mid", "Highest"),
+                       include.lowest = TRUE)
+  ) %>%
+  group_by(income_group) %>%
+  summarise(
+    total_actual = sum(infestation_count),
+    total_pred   = sum(pred),
+    mean_error   = mean(error),          # + over-predicts, - under-predicts
+    MAE          = mean(abs(error)),
+    .groups = "drop"
+  )
+
+errors_by_income
+```
+
+## VISUALIZING MODEL 7 (NEIGHBORHOOD MODEL)
+
+The charts follow the data through the pipeline: the outcome -\> the new
+predictors -\> what the model learned -\> how well it predicts -\> where
+it is wrong -\> how useful its ranked list is.
+
+```{r VIZ SETUP}
+# Extra packages: scales only (comes with ggplot2)
+library(scales)
+
+m7 <- poisson_neighborhood   # short name for Model 7
+
+# Colors (one blue scale for amounts, blue/red for over/under)
+seq_blue  <- c("#cce3fd", "#84b9f3", "#338ced", "#2370cd", "#1757ac", "#0e3d7e")
+col_blue  <- "#257de0"   # Model 7 / actual
+col_orng  <- "#f47230"   # comparison rule / predicted
+col_aqua  <- "#00b894"   # second comparison rule
+col_red   <- "#ec4647"
+col_mid   <- "#efefef"   # neutral gray
+col_ink2  <- "#666666"   # secondary text
+
+theme_chart <- function() {
+  theme_minimal(base_size = 11) +
+    theme(
+      panel.grid.minor   = element_blank(),
+      panel.grid.major   = element_line(color = "#e7e7e7", linewidth = 0.3),
+      axis.text          = element_text(color = col_ink2),
+      axis.title         = element_text(color = col_ink2),
+      plot.title         = element_text(face = "bold", color = "#191919"),
+      plot.subtitle      = element_text(color = col_ink2),
+      plot.caption       = element_text(color = col_ink2, hjust = 0),
+      legend.position    = "top",
+      legend.title       = element_blank()
+    )
+}
+
+theme_map <- function() {
+  theme_void(base_size = 11) +
+    theme(
+      plot.title    = element_text(face = "bold", color = "#191919"),
+      plot.subtitle = element_text(color = col_ink2),
+      plot.caption  = element_text(color = col_ink2, hjust = 0),
+      strip.text    = element_text(face = "bold", color = "#191919"),
+      legend.title  = element_text(color = col_ink2, size = 9)
+    )
+}
+
+# Block group shapes for every map
+bg_shapes <- acs_bg %>% select(GEOID)
+
+# Model 7's predictions for every 2019 row (2019 = data it was NOT trained on)
+val_m7 <- model_validation %>%
+  mutate(
+    pred_m7  = predict(m7, newdata = model_validation, type = "response"),
+    resid_m7 = infestation_count - pred_m7     # + = MORE complaints than predicted
+  )
+```
+
+### 1. The outcome over time
+
+How to read it: each point is the total number of residential
+infestation complaints in the whole city that month. The shaded bands
+show which months were used to train, validate and test. Look for a
+repeating seasonal shape.
+
+```{r VIZ 1 COMPLAINTS OVER TIME}
+monthly_totals <- model_panel %>%
+  group_by(month) %>%
+  summarise(complaints = sum(infestation_count), .groups = "drop")
+
+ggplot(monthly_totals, aes(month, complaints)) +
+  annotate("rect", xmin = as.Date("2019-01-01"), xmax = as.Date("2019-12-31"),
+           ymin = -Inf, ymax = Inf, fill = "#cce3fd", alpha = 0.5) +
+  annotate("rect", xmin = as.Date("2020-01-01"), xmax = as.Date("2020-03-31"),
+           ymin = -Inf, ymax = Inf, fill = "#fde3d6", alpha = 0.7) +
+  annotate("text", x = as.Date("2017-12-01"), y = Inf, vjust = 1.5,
+           label = "Train", color = col_ink2, size = 3.5) +
+  annotate("text", x = as.Date("2019-07-01"), y = Inf, vjust = 1.5,
+           label = "Validate", color = col_ink2, size = 3.5) +
+  annotate("text", x = as.Date("2020-02-10"), y = Inf, vjust = 1.5,
+           label = "Test", color = col_ink2, size = 3.5) +
+  geom_line(color = col_blue, linewidth = 0.8) +
+  geom_point(color = col_blue, size = 2) +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b %Y") +
+  labs(
+    title = "Residential infestation complaints by month, citywide",
+    subtitle = "311 'Infestation Residential' requests, Nov 2016 - Mar 2020",
+    x = NULL, y = "Complaints"
+  ) +
+  theme_chart()
+```
+
+### 2. Where complaints happen
+
+How to read it: darker block groups had more complaints from 2016 to
+2019. Most block groups had very few, so the colors are grouped into
+bins.
+
+```{r VIZ 2 COMPLAINT MAP}
+complaints_by_bg <- model_panel %>%
+  filter(month < as.Date("2020-01-01")) %>%
+  group_by(GEOID) %>%
+  summarise(total = sum(infestation_count), .groups = "drop") %>%
+  mutate(total_bin = cut(total,
+                         breaks = c(-Inf, 0, 1, 3, 6, 10, Inf),
+                         labels = c("0", "1", "2-3", "4-6", "7-10", "11+")))
+
+bg_shapes %>%
+  left_join(complaints_by_bg, by = "GEOID") %>%
+  ggplot() +
+  geom_sf(aes(fill = total_bin), color = NA) +
+  scale_fill_manual(values = seq_blue, na.value = col_mid, name = "Complaints") +
+  labs(
+    title = "Total residential infestation complaints, 2016-2019",
+    subtitle = "By 2020 census block group"
+  ) +
+  theme_map()
+```
+
+### 3. The three predictors Model 7 adds
+
+How to read it: each map ranks block groups from lowest (light) to
+highest (dark) on one predictor, so the three can share one color scale.
+Compare these patterns with the complaint map above.
+
+### 4. What the model learned
+
+How to read it: each dot is one predictor. The dot shows how much
+expected complaints change when that predictor goes up by one standard
+deviation (a "typical" difference between block groups). Right of the
+line = more complaints, left = fewer. Gray predictors have a 95%
+interval crossing 1, so their effect is not clearly different from zero.
+
+Why "per standard deviation": the raw coefficients are per 1 unit, and
+units differ (dollars, percent, counts), so they can't be compared
+directly.
+
+```{r}
+predictor_labels <- c(
+  # Complaint history and city records (previous month)
+  infestation_count_lag1     = "Infestation complaints, last month",
+  property_violation_count   = "L&I property violations",
+  demolition_total           = "Demolition permits",
+  demolition_violation_count = "Demolition violation cases",
+  permit_count               = "Building permits",
+
+  # 311 requests (previous month)
+  `311_RUBBISH/RECYCLABLE MATERIAL COLLECTION` = "311: Missed trash or recycling",
+  `311_ILLEGAL DUMPING`                        = "311: Illegal dumping",
+  `311_SANITATION / DUMPSTER VIOLATION`        = "311: Sanitation or dumpster violation",
+  `311_MAINTENANCE RESIDENTIAL OR COMMERCIAL`  = "311: Property maintenance",
+  `311_MAINTENANCE COMPLAINT`                  = "311: Maintenance complaint",
+  `311_VACANT HOUSE OR COMMERCIAL`             = "311: Vacant property",
+  `311_DEAD ANIMAL IN STREET`                  = "311: Dead animal in street",
+
+  # People and income (census)
+  median_household_income = "Median household income",
+  median_age              = "Median age",
+  average_household_size  = "Average household size",
+  unemployment_rate       = "Unemployment rate",
+  rent_burden_rate        = "Renters paying 30%+ of income on rent",
+
+  # Housing (census)
+  vacancy_rate          = "Vacant homes (%)",
+  renter_occupancy_rate = "Renter-occupied homes (%)",
+  multifamily_rate      = "Apartment buildings, 2+ units (%)",
+  rowhouse_rate         = "Rowhouses (%)",
+  older_housing_rate    = "Homes built before 1940 (%)",
+  postwar_housing_rate  = "Homes built 1940-1959 (%)",
+  overcrowding_rate     = "Overcrowded homes (%)",
+
+  # Neighborhood features
+  community_garden_count = "Community gardens",
+  transit_stop_count     = "Transit stops",
+  combined_sewer_pct     = "Area on combined sewer (%)",
+  lpss_per1000           = "Low-produce stores per 1,000 residents",
+  hpss_per1000           = "High-produce stores per 1,000 residents",
+  low_food_access        = "Low food access area",
+  total_restaurants      = "Restaurants",
+  bid_pct                = "Area in a business district (%)",
+  vacant_bldg_count      = "Vacant buildings",
+  litter_score           = "Litter score",
+
+  # Reporting and history (Models 8-9)
+  all_311_per1000 = "All 311 calls per 1,000 residents",
+  infest_m2to3    = "Infestation complaints, 2-3 months ago",
+  infest_m4to12   = "Infestation complaints, 4-12 months ago",
+  nbr_past12      = "Neighbors' complaints, past 12 months"
+)
+
+nice_labels <- function(x) {
+  x   <- as.character(x)
+  out <- unname(predictor_labels[x])
+  ifelse(is.na(out), x, out)   # falls back to the raw name if one is missing
+}
+
+# MODEL FOR THE COEFFICIENT COMPARISON
+final_model <- poisson_neighborhood
+
+# Predictors included in the full model
+predictor_names <- all.vars(formula(final_model))[-1]
+
+# Calculate standard deviations from the training data
+predictor_sd <- model_train %>%
+  summarise(across(all_of(predictor_names), ~ sd(.x, na.rm = TRUE))) %>%
+  pivot_longer(
+    everything(),
+    names_to = "var",
+    values_to = "sd"
+  )
+
+# Extract rate ratios and 95% confidence intervals
+get_effects <- function(model, version) {
+  broom::tidy(model, conf.int = TRUE) %>%
+    filter(term != "(Intercept)") %>%
+    rename(var = term) %>%
+    left_join(predictor_sd, by = "var") %>%
+    mutate(
+      rr = exp(estimate * sd),
+      lo = exp(conf.low * sd),
+      hi = exp(conf.high * sd),
+      version = version
+    ) %>%
+    select(var, rr, lo, hi, version)
+}
+
+# Effects in the full model
+full <- get_effects(final_model, "In the full model")
+
+# Fit each predictor separately
+alone <- map_dfr(predictor_names, function(v) {
+
+  single_formula <- as.formula(
+    paste0("infestation_count ~ `", v, "`")
+  )
+
+  single_model <- glm(
+    single_formula,
+    data = model_train,
+    family = poisson(link = "log")
+  )
+
+  get_effects(single_model, "On its own")
+})
+
+# --- Classify every estimate by its 95% interval ---
+classify <- function(lo, hi) {
+  case_when(lo > 1 ~ "Raises complaints",
+            hi < 1 ~ "Lowers complaints",
+            TRUE   ~ "No clear effect")
+}
+
+dir_levels <- c("Raises complaints", "No clear effect", "Lowers complaints")
+
+# Group rows by what the FULL model says
+row_groups <- full %>%
+  transmute(var, group = factor(classify(lo, hi), levels = dir_levels))
+
+order_vars <- full %>% arrange(rr) %>% pull(var)
+
+both <- bind_rows(alone, full) %>%
+  mutate(direction = factor(classify(lo, hi), levels = dir_levels)) %>%
+  inner_join(row_groups, by = "var") %>%
+  mutate(var     = factor(var, levels = order_vars),
+         version = factor(version, levels = c("On its own", "In the full model")))
+
+nice_labels <- function(x) {
+  x %>% str_replace("^311_", "311: ") %>%
+    str_replace_all("_", " ") %>% str_to_sentence()
+}
+
+ggplot(both, aes(x = rr, y = var, color = direction)) +
+  geom_vline(xintercept = 1, color = "#c2c2c2") +
+  geom_linerange(aes(xmin = lo, xmax = hi), linewidth = 0.7) +
+  geom_point(size = 2.5) +
+  facet_grid(group ~ version, scales = "free_y", space = "free_y") +
+  scale_x_log10() +
+  scale_y_discrete(labels = nice_labels) +
+  scale_color_manual(values = c("Raises complaints" = col_red,
+                                "No clear effect"   = "#b3b3b3",
+                                "Lowers complaints" = col_blue),
+                     drop = FALSE) +
+  labs(title = "Which predictors raise or lower infestation complaints",
+       subtitle = "Rate ratio per 1 SD increase, with 95% interval. Rows grouped by the 
+full model's result.",
+       x = "Rate ratio (log scale; 1 = no change)", y = NULL) +
+  theme_chart() +
+  theme(strip.text.y = element_text(angle = 0, hjust = 0, face = "bold"),
+        strip.text.x = element_text(face = "bold"),
+        panel.spacing.y = unit(1, "lines"),
+        axis.text.y = element_text(size = 7, angle = 30, hjust = 1, color = "#191919"))
+```
+
+### 5. Predicted vs actual, month by month (2019)
+
+How to read it: the two lines are the city's actual complaints and Model
+7's predicted total for each month of 2019. A gap that changes with the
+season means the model is missing a seasonal pattern.
+
+```{r VIZ 5 PREDICTED VS ACTUAL BY MONTH}
+monthly_fit <- val_m7 %>%
+  group_by(month) %>%
+  summarise(Actual = sum(infestation_count),
+            Predicted = sum(pred_m7), .groups = "drop") %>%
+  pivot_longer(-month, names_to = "series", values_to = "complaints")
+
+end_labels <- monthly_fit %>% filter(month == max(month))
+
+ggplot(monthly_fit, aes(month, complaints, color = series)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.5) +
+  geom_text(data = end_labels, aes(label = series),
+            hjust = -0.2, size = 3.5, show.legend = FALSE) +
+  scale_color_manual(values = c(Actual = col_blue, Predicted = col_orng)) +
+  scale_x_date(date_labels = "%b", date_breaks = "1 month",
+               expand = expansion(mult = c(0.02, 0.12))) +
+  labs(
+    title = "Model 7: predicted vs actual complaints by month, 2019",
+    x = NULL, y = "Complaints (citywide)"
+  ) +
+  theme_chart() +
+  theme(legend.position = "none")
+```
+
+### 6. Are the predictions the right size? (calibration)
+
+How to read it: block group-months are sorted into 10 equal groups by
+their prediction. Each dot compares the group's average prediction with
+its average actual complaints. Dots on the dashed line = right on
+average. Above the line = the model predicts too low; below = too high.
+
+```{r VIZ 6 CALIBRATION}
+calibration <- val_m7 %>%
+  mutate(decile = ntile(pred_m7, 10)) %>%
+  group_by(decile) %>%
+  summarise(mean_pred = mean(pred_m7),
+            mean_actual = mean(infestation_count), .groups = "drop")
+
+ggplot(calibration, aes(mean_pred, mean_actual)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#c2c2c2") +
+  geom_line(color = col_blue, linewidth = 0.8) +
+  geom_point(color = col_blue, size = 2.5) +
+  geom_text(aes(label = decile), vjust = -1, size = 3, color = col_ink2) +
+  labs(
+    title = "Model 7 calibration, 2019",
+    subtitle = "Numbers = prediction decile (10 = highest predicted risk)",
+    x = "Average predicted complaints per block group-month",
+    y = "Average actual complaints"
+  ) +
+  theme_chart()
+```
+
+### 7. Predicted vs actual on the map (2019)
+
+How to read it: both maps use the same color scale. If the model is
+good, the two maps should look alike.
+
+```{r VIZ 7 PREDICTED VS ACTUAL MAPS}
+bg_fit <- val_m7 %>%
+  group_by(GEOID) %>%
+  summarise(`Actual complaints, 2019`           = sum(infestation_count),
+            `Model 7 expected complaints, 2019` = sum(pred_m7),
+            .groups = "drop") %>%
+  pivot_longer(-GEOID, names_to = "panel", values_to = "value") %>%
+  mutate(
+    panel = factor(panel, levels = c("Actual complaints, 2019",
+                                     "Model 7 expected complaints, 2019")),
+    # Same bins for both maps; expected values are rounded to whole complaints
+    bin = cut(value,
+              breaks = c(-Inf, 0.5, 1.5, 2.5, 4.5, Inf),
+              labels = c("0", "1", "2", "3-4", "5+"))
+  )
+
+bg_shapes %>%
+  inner_join(bg_fit, by = "GEOID") %>%
+  ggplot() +
+  geom_sf(aes(fill = bin), color = NA) +
+  facet_wrap(~ panel) +
+  scale_fill_manual(values = c("0"   = col_mid,
+                               "1"   = seq_blue[2],
+                               "2"   = seq_blue[3],
+                               "3-4" = seq_blue[5],
+                               "5+"  = seq_blue[6]),
+                    drop = FALSE, name = "Complaints in 2019") +
+  labs(title = "Where Model 7 expected complaints vs. where they happened, 2019",
+       subtitle = "Expected values rounded to whole complaints; gray = fewer than 0.5") +
+  theme_map() +
+  theme(legend.position = "bottom")
+```
+
+### 8. Where the model is wrong (residual map)
+
+How to read it: red block groups had MORE complaints than predicted (the
+model under-predicts there). Blue had FEWER (it over-predicts). Gray is
+about right. Clusters of one color mean the model is missing something
+about that area.
+
+```{r VIZ 8 RESIDUAL MAP}
+bg_resid <- val_m7 %>%
+  group_by(GEOID) %>%
+  summarise(actual   = sum(infestation_count),
+            expected = sum(pred_m7),
+            diff     = actual - expected,          # + = more complaints than expected
+            .groups  = "drop") %>%
+  mutate(diff_bin = cut(diff,
+                        breaks = c(-Inf, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, Inf),
+                        labels = c("3+ fewer than expected",
+                                   "2 fewer than expected",
+                                   "1 fewer than expected",
+                                   "About as expected",
+                                   "1 more than expected",
+                                   "2 more than expected",
+                                   "3+ more than expected")))
+
+# Blues for fewer, gray in the middle, reds for more
+div_cols <- rev(RColorBrewer::brewer.pal(7, "RdBu"))
+div_cols[4] <- col_mid
+
+bg_shapes %>%
+  left_join(bg_resid, by = "GEOID") %>%
+  ggplot() +
+  geom_sf(aes(fill = diff_bin), color = NA) +
+  scale_fill_manual(values = setNames(div_cols, levels(bg_resid$diff_bin)),
+                    drop = FALSE, na.value = "white", name = NULL) +
+  labs(
+    title = "Where Model 7 missed in 2019",
+    subtitle = "Actual complaints minus expected complaints, rounded to whole complaints\nRed = the model under-predicted; blue = it over-predicted"
+  ) +
+  theme_map()
+```
+
+### 9. How useful is the ranked list? (capture curve)
+
+How to read it: move right along the x-axis and the City inspects more
+block groups each month. The y-axis shows what share of that month's
+complaints happen in the block groups it inspected. Higher lines are
+better. The dashed diagonal is picking block groups at random. The
+vertical line marks the 10% used in the report.
+
+Two comparison rules are shown:
+
+- Last month's complaints (the rule in your report)
+- Complaints over the past 12 months (a tougher, fairer comparison)
+
+```{r VIZ 9 CAPTURE CURVE}
+# Complaints in each block group over the previous 12 months
+past12 <- model_panel %>%
+  arrange(GEOID, month) %>%
+  group_by(GEOID) %>%
+  mutate(cs = cumsum(infestation_count),
+         past12_count = lag(cs, 1, default = 0) - lag(cs, 13, default = 0)) %>%
+  ungroup() %>%
+  select(GEOID, month, past12_count)
+
+val_m7 <- val_m7 %>% left_join(past12, by = c("GEOID", "month"))
+
+capture_curve <- function(data, score_col, shares = seq(0.01, 0.5, by = 0.01)) {
+  n_bg <- n_distinct(data$GEOID)
+  map_dfr(shares, function(s) {
+    n_flag <- round(n_bg * s)
+    data %>%
+      group_by(month) %>%
+      mutate(flag = rank(-.data[[score_col]], ties.method = "first") <= n_flag) %>%
+      ungroup() %>%
+      summarise(share_flagged = s,
+                share_caught  = sum(infestation_count[flag]) / sum(infestation_count))
+  })
+}
+
+curves <- bind_rows(
+  capture_curve(val_m7, "pred_m7")                %>% mutate(rule = "Model 7"),
+  capture_curve(val_m7, "past12_count")           %>% mutate(rule = "Past 12 months' complaints"),
+  capture_curve(val_m7, "infestation_count_lag1") %>% mutate(rule = "Last month's complaints")
+) %>%
+  mutate(rule = factor(rule, levels = c("Model 7", "Past 12 months' complaints",
+                                        "Last month's complaints")))
+
+ggplot(curves, aes(share_flagged, share_caught, color = rule)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#c2c2c2") +
+  geom_vline(xintercept = 0.10, color = "#c2c2c2") +
+  geom_line(linewidth = 0.8) +
+  scale_color_manual(values = c(col_blue, col_aqua, col_orng)) +
+  scale_x_continuous(labels = percent) +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(
+    title = "Share of 2019 complaints found, by share of block groups inspected",
+    subtitle = "Each month, inspect the top-ranked block groups under each rule",
+    x = "Block groups inspected each month",
+    y = "Complaints found"
+  ) +
+  theme_chart()
+```
+
+### 10. One month on the map: hits and misses
+
+How to read it: the model flags its top 10% of block groups for July
+2019.
+
+- Dark blue: flagged and had a complaint (a hit)
+- Light blue: flagged but no complaint
+- Red: had a complaint but was not flagged (a miss)
+
+Change `show_month` to look at a different month.
+
+```{r VIZ 10 HITS AND MISSES MAP}
+show_month <- as.Date("2019-07-01")
+n_flag <- round(n_distinct(val_m7$GEOID) * 0.10)
+
+one_month <- val_m7 %>%
+  filter(month == show_month) %>%
+  mutate(
+    flagged = rank(-pred_m7, ties.method = "first") <= n_flag,
+    result = case_when(
+      flagged  & infestation_count > 0 ~ "Flagged, had a complaint",
+      flagged                          ~ "Flagged, no complaint",
+      infestation_count > 0            ~ "Not flagged, had a complaint",
+      TRUE                             ~ "Not flagged, no complaint"
+    )
+  )
+
+bg_shapes %>%
+  left_join(one_month %>% select(GEOID, result), by = "GEOID") %>%
+  ggplot() +
+  geom_sf(aes(fill = result), color = "white", linewidth = 0.05) +
+  scale_fill_manual(values = c(
+    "Flagged, had a complaint"     = "#1757ac",
+    "Flagged, no complaint"        = "#9dc8f7",
+    "Not flagged, had a complaint" = col_red,
+    "Not flagged, no complaint"    = col_mid
+  ), na.value = "white", name = NULL) +
+  labs(
+    title = paste("Model 7's top 10% vs actual complaints,", format(show_month, "%B %Y"))
+  ) +
+  theme_map()
+```
+
+```{r}
+n_flag <- round(n_distinct(val_m7$GEOID) * 0.10)
+
+# Which block groups the model flagged each month of 2019
+flags_2019 <- val_m7 %>%
+  group_by(month) %>%
+  mutate(flagged = rank(-pred_m7, ties.method = "first") <= n_flag) %>%
+  ungroup() %>%
+  transmute(GEOID, month = as.Date(month), flagged)
+
+# 2019 complaints the model missed, at their real locations
+misses_2019 <- philly_311_bg %>%
+  filter(infestation, !is.na(GEOID),
+         requested_datetime >= as.POSIXct("2019-01-01", tz = "UTC"),
+         requested_datetime <  as.POSIXct("2020-01-01", tz = "UTC")) %>%
+  mutate(month = as.Date(month)) %>%
+  left_join(flags_2019, by = c("GEOID", "month")) %>%
+  filter(!(flagged %in% TRUE))
+
+# Half-mile hexagons touching the city (CRS 2272 is in feet)
+city <- st_union(bg_shapes)
+hex <- st_make_grid(bg_shapes, cellsize = 2640, square = FALSE) %>%
+  st_sf()
+hex <- hex[lengths(st_intersects(hex, city)) > 0, ] %>%
+  mutate(hex_id = row_number())
+
+# Count misses in each hexagon
+hex_counts <- hex %>%
+  mutate(misses = lengths(st_intersects(hex, misses_2019)))
+
+# Getis-Ord Gi* hot spot test
+nb_hex <- poly2nb(hex_counts, queen = FALSE)
+lw_hex <- nb2listw(include.self(nb_hex), style = "B", zero.policy = TRUE)
+
+hex_counts <- hex_counts %>%
+  mutate(
+    gi = as.numeric(localG(misses, lw_hex, zero.policy = TRUE)),
+    hotspot = case_when(
+      gi > 2.58 ~ "Hot spot (99% confidence)",
+      gi > 1.96 ~ "Hot spot (95% confidence)",
+      gi > 1.65 ~ "Hot spot (90% confidence)",
+      TRUE      ~ "Not significant"
+    ),
+    hotspot = factor(hotspot, levels = c("Hot spot (99% confidence)",
+                                         "Hot spot (95% confidence)",
+                                         "Hot spot (90% confidence)",
+                                         "Not significant"))
+  )
+
+ggplot(hex_counts) +
+  geom_sf(aes(fill = hotspot), color = "white", linewidth = 0.1) +
+  geom_sf(data = districts, fill = NA, color = "#666666", linewidth = 0.3) +
+  geom_sf(data = city, fill = NA, color = "#444444", linewidth = 0.4) +
+  scale_fill_manual(values = c("Hot spot (99% confidence)" = "#b2182b",
+                               "Hot spot (95% confidence)" = "#ef8a62",
+                               "Hot spot (90% confidence)" = "#fddbc7",
+                               "Not significant"           = "#f2f2f2"),
+                    drop = FALSE, name = NULL) +
+  labs(title = "Clusters of complaints Model 7 missed, 2019",
+       subtitle = "Getis-Ord Gi* on half-mile hexagons; outlines are planning districts") +
+  theme_map()
+```
+
+### 11. Errors by income
+
+How to read it: for each quarter of block groups by median income, the
+bars compare actual 2019 complaints with Model 7's prediction. If the
+orange bar is shorter than the blue bar, the model under-predicts for
+that group, and those households are more likely to be left off the
+list.
+
+```{r VIZ 11 ERRORS BY INCOME}
+income_cuts <- quantile(val_m7$median_household_income, c(0, .25, .5, .75, 1), na.rm = TRUE)
+
+by_income <- val_m7 %>%
+  mutate(income_group = cut(median_household_income, breaks = income_cuts,
+                            labels = c("Lowest", "Low-middle", "High-middle", "Highest"),
+                            include.lowest = TRUE)) %>%
+  group_by(income_group) %>%
+  summarise(Actual = sum(infestation_count),
+            Predicted = sum(pred_m7), .groups = "drop") %>%
+  pivot_longer(-income_group, names_to = "series", values_to = "complaints")
+
+ggplot(by_income, aes(income_group, complaints, fill = series)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  geom_text(aes(label = round(complaints)),
+            position = position_dodge(width = 0.75), vjust = -0.4,
+            size = 3.2, color = col_ink2) +
+  scale_fill_manual(values = c(Actual = col_blue, Predicted = col_orng)) +
+  labs(
+    title = "Model 7: actual vs predicted complaints by income, 2019",
+    subtitle = "Block groups split into quarters by median household income",
+    x = "Median household income", y = "Complaints"
+  ) +
+  theme_chart()
+```
+
+```{r}
+geoid_order <- bg_shapes$GEOID
+nb_bg <- poly2nb(bg_shapes, queen = FALSE)
+n_bg <- length(geoid_order)
+
+# Block groups plus every block group touching them
+with_neighbors <- function(geoids) {
+  idx  <- match(geoids, geoid_order)
+  nbrs <- unlist(nb_bg[idx])
+  nbrs <- nbrs[nbrs > 0]
+  geoid_order[unique(c(idx, nbrs))]
+}
+
+# Simulate one deployment strategy over every month of 2019
+evaluate_deployment <- function(seed_share, add_neighbors, data = val_m7) {
+  n_seed <- round(n_bg * seed_share)
+  data %>%
+    group_by(month) %>%
+    group_modify(~ {
+      seeds   <- .x$GEOID[rank(-.x$pred_m7, ties.method = "first") <= n_seed]
+      covered <- if (add_neighbors) with_neighbors(seeds) else seeds
+      tibble(bgs_covered = length(covered),
+             complaints  = sum(.x$infestation_count),
+             caught      = sum(.x$infestation_count[.x$GEOID %in% covered]))
+    }) %>%
+    ungroup() %>%
+    summarise(bgs_per_month  = round(mean(bgs_covered)),
+              share_of_city  = mean(bgs_covered) / n_bg,
+              complaints_found = sum(caught),
+              capture_rate   = sum(caught) / sum(complaints),
+              found_per_100_visits = 100 * sum(caught) / sum(bgs_covered))
+}
+
+# A and B
+strat_A <- evaluate_deployment(0.10, FALSE)
+strat_B <- evaluate_deployment(0.10, TRUE)
+
+# C: same area as B, but ranked only
+strat_C <- evaluate_deployment(strat_B$share_of_city, FALSE)
+
+# D: find the number of seeds whose neighborhoods add up to about 10% of the city
+seed_grid <- seq(0.005, 0.08, by = 0.0025)
+coverage  <- map_dbl(seed_grid, ~ evaluate_deployment(.x, TRUE)$share_of_city)
+best_seed <- seed_grid[which.min(abs(coverage - 0.10))]
+strat_D   <- evaluate_deployment(best_seed, TRUE)
+
+bind_rows(
+  "A. Top 10% only"                    = strat_A,
+  "B. Top 10% + neighbors"             = strat_B,
+  "C. Same area as B, ranked only"     = strat_C,
+  "D. Same effort as A, clustered"     = strat_D,
+  .id = "strategy"
+) %>%
+  kable(digits = 3,
+        col.names = c("Strategy", "Block groups per month", "Share of city",
+                      "Complaints found", "Capture rate", "Found per 100 visits"),
+        caption = "Deploying teams by model rank vs. by rank plus neighbors, 2019") %>%
+  kable_styling()
+```
+
+```{r}
+final_model <- poisson_neighborhood  # change if your final model changes
+predictor_names <- all.vars(formula(final_model))[-1]
+
+# Poisson deviance on 2019: a finer-grained error measure (lower = better)
+val_deviance <- function(model, data = model_validation) {
+  mu <- predict(model, newdata = data, type = "response")
+  y  <- data$infestation_count
+  2 * sum(ifelse(y > 0, y * log(y / mu), 0) - (y - mu))
+}
+
+base_caught <- capture_rate(final_model)$reports_caught
+base_dev    <- val_deviance(final_model)
+
+# Refit without each predictor, one at a time
+drop_one_all <- map_dfr(predictor_names, function(v) {
+  m <- update(final_model, as.formula(paste0(". ~ . - `", v, "`")))
+  tibble(var            = v,
+         caught_without = capture_rate(m)$reports_caught,
+         dev_without    = val_deviance(m))
+}) %>%
+  mutate(
+    caught_change = base_caught - caught_without,   # + = predictor helps
+    dev_change    = dev_without - base_dev,         # + = predictor helps
+    effect = case_when(caught_change >=  3 ~ "Helps",
+                       caught_change <= -3 ~ "Hurts",
+                       TRUE                ~ "No clear difference"),
+    effect = factor(effect, levels = c("Helps", "No clear difference", "Hurts")),
+    label  = fct_reorder(nice_labels(var), caught_change)
+  )
+
+ggplot(drop_one_all, aes(caught_change, label, fill = effect)) +
+  annotate("rect", xmin = -2.5, xmax = 2.5, ymin = -Inf, ymax = Inf,
+           fill = "#f2f2f2") +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, color = "#8a8a8a") +
+  scale_fill_manual(values = c("Helps" = col_blue,
+                               "No clear difference" = "#b3b3b3",
+                               "Hurts" = col_orng),
+                    drop = FALSE, name = NULL) +
+  labs(
+    title = "How much each predictor helps the model find complaints",
+    subtitle = sprintf(
+      "Complaints lost when the predictor is removed (2019; full model finds %d of 460).\nGray band = within about 2 complaints, likely noise.",
+      base_caught),
+    x = "Complaints the model finds because of this predictor",
+    y = NULL
+  ) +
+  theme_chart() +
+  theme(axis.text.y = element_text(size = 9, color = "#191919"))
+```
+
+# RECOMMENDED LIMITATIONS & SAFEGUARDS
+
+Complaints do not indicate actual infestations, they tell us who is
+complaining, which introduces reporting bias.
+
+The panel ends in March 2020, before the pandemic changed 311 use,
+housing and city services. The model would need to be refit on recent
+data before the City uses it to respond to the 2026 resolution.
+
+Infestation complaints vary by season, but the model has no season term.
+The test months are January to March, usually a low season, which may
+explain why it over-predicts across the city. Adding month-of-year terms
+is the most direct fix.
+
+# STATEMENT OF EACH TEAM MEMBERS CONTRIBUTION
+
+- Data Collection: Sara, Gautami, Tegan, Sophia
+- Data Cleaning: Sophia
+- Model Code: Sara, Sophia
+- Error Testing Code: Gautami
+- Report: Sara, Tegan
+- Presentation: Sara, Tegan, Sophia, Gautami
